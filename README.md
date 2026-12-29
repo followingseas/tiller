@@ -34,9 +34,11 @@ tiller config       # 메뉴를 다시 열어 설정 변경
 
 최초 실행 시 `mode → model → effort` 를 방향키(↑↓)와 Enter 로 선택한다. 한 번 선택하면 이후에는 메뉴 없이 저장한 설정으로 실행되며, 설정을 바꾸려면 `tiller config` 를 사용한다.
 
+메뉴는 터미널에서만 표시된다. 파이프나 CI 에서 실행하려면 먼저 터미널에서 `tiller config` 로 설정을 저장한다.
+
 ## 설정 파일
 
-설정은 XDG Base Directory 규칙에 따라 `~/.config/tiller/config.json` 에 저장된다. 메뉴에 표시되는 후보 목록(`options`)을 직접 편집해 항목을 추가하거나 제거할 수 있다.
+설정은 XDG Base Directory 규칙에 따라 `~/.config/tiller/config.json` 에 저장된다. 메뉴에 표시되는 후보 목록(`options`)을 직접 편집해 항목을 추가하거나 제거할 수 있다. 편집한 파일이 올바른 JSON 이 아니면 경로를 안내하고 메뉴를 표시한다. 메뉴에서 다시 선택하면 원본은 `config.json.bak` 으로 남고, 이미 있으면 `config.json.bak.2` 처럼 번호가 붙는다.
 
 ## 요구사항
 

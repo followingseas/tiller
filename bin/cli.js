@@ -5,5 +5,5 @@
 
 import { main } from '../src/cli.js';
 
-const code = await main(process.argv.slice(2));
-process.exit(code);
+// top-level await 를 쓰지 않는다 — 메뉴에서 입력이 끊기면(Ctrl+D) Node 가 경고를 출력한다.
+main(process.argv.slice(2)).then((code) => process.exit(code));

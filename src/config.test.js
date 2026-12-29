@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -42,6 +43,9 @@ async function withTmpConfig(fn) {
     await fs.rm(dir, { recursive: true, force: true });
   }
 }
+
+// 권한 비트로 쓰기를 막는 테스트는 root 에서는 성립하지 않는다.
+const skipAsRoot = process.getuid?.() === 0 ? 'root 는 권한 비트를 무시한다' : false;
 
 test('defaultConfig 는 version 1 과 기본 selection 을 반환한다', () => {
   const config = defaultConfig();
@@ -111,6 +115,13 @@ test('resolveConfigPath 는 XDG_CONFIG_HOME 가 없으면 ~/.config 로 폴백�
 
 test('resolveConfigPath 는 XDG_CONFIG_HOME 가 빈 문자열이면 ~/.config 로 폴백한다', () => {
   const p = resolveConfigPath({ env: { XDG_CONFIG_HOME: '' }, homedir: '/home/u' });
+
+  assert.equal(p, path.join('/home/u', '.config', 'tiller', 'config.json'));
+});
+
+test('resolveConfigPath 는 XDG_CONFIG_HOME 이 상대 경로면 무시한다', () => {
+  // XDG Base Directory 명세: 상대 경로는 유효하지 않은 값으로 보고 무시한다
+  const p = resolveConfigPath({ env: { XDG_CONFIG_HOME: 'rel/xdg' }, homedir: '/home/u' });
 
   assert.equal(p, path.join('/home/u', '.config', 'tiller', 'config.json'));
 });
@@ -247,19 +258,62 @@ test('load 는 selection 이 누락되면 전체 invalidSteps 를 돌려준다',
   });
 });
 
-test('load 는 손상된 JSON 이면 기본값으로 재생성하고 전체 invalidSteps 를 돌려준다', async () => {
+test('load 는 손상된 JSON 이면 파일을 그대로 두고 기본값과 전체 invalidSteps 를 돌려준다', async () => {
   await withTmpConfig(async (configPath, legacyConfigPath) => {
     await fs.writeFile(configPath, '{ broken json');
 
+    const { config, invalidSteps, corruptedPath } = await load({ configPath, legacyConfigPath });
+
+    assert.deepEqual(config, defaultConfig());
+    assert.deepEqual(invalidSteps, ['mode', 'model', 'effort']);
+    assert.equal(corruptedPath, configPath);
+    assert.equal(await fs.readFile(configPath, 'utf8'), '{ broken json');
+  });
+});
+
+test('load 는 정상 파일이면 corruptedPath 를 채우지 않는다', async () => {
+  await withTmpConfig(async (configPath, legacyConfigPath) => {
+    await fs.writeFile(configPath, JSON.stringify(defaultConfig()));
+
+    const { corruptedPath } = await load({ configPath, legacyConfigPath });
+
+    assert.equal(corruptedPath, undefined);
+  });
+});
+
+test('load 는 options 가 없거나 고를 항목이 없는 단계를 기본 목록으로 채운다', async () => {
+  const defaults = defaultConfig().options;
+  const custom = [{ label: '내 모델', flag: 'custom' }];
+  const cases = [
+    [{}, defaults],
+    [{ options: null }, defaults],
+    [{ options: { mode: [], model: custom, effort: 'high' } }, { ...defaults, model: custom }],
+    [
+      { options: { mode: [null, 'auto'], model: [{ label: 'flag 없음' }, ...custom] } },
+      { ...defaults, model: custom },
+    ],
+  ];
+
+  for (const [content, expected] of cases) {
+    await withTmpConfig(async (configPath, legacyConfigPath) => {
+      await fs.writeFile(configPath, JSON.stringify(content));
+
+      const { config, invalidSteps } = await load({ configPath, legacyConfigPath });
+
+      assert.deepEqual(config.options, expected);
+      assert.deepEqual(invalidSteps, ['mode', 'model', 'effort']);
+    });
+  }
+});
+
+test('load 는 옮긴 permission mode 를 기록할 수 없어도 옮긴 값으로 이어 간다', { skip: skipAsRoot }, async () => {
+  await withTmpConfig(async (configPath, legacyConfigPath) => {
+    await fs.writeFile(configPath, JSON.stringify(legacyModeConfig()), { mode: 0o444 });
+
     const { config, invalidSteps } = await load({ configPath, legacyConfigPath });
 
-    assert.deepEqual(invalidSteps, ['mode', 'model', 'effort']);
-    assert.equal(config.version, 1);
-
-    // 손상 파일이 기본값으로 재생성됐는지 확인
-    const reread = parseConfig(await fs.readFile(configPath, 'utf8'));
-    assert.deepEqual(reread.options, defaultConfig().options);
-    assert.deepEqual(reread.selection, defaultConfig().selection);
+    assert.equal(config.selection.mode, 'manual');
+    assert.deepEqual(invalidSteps, []);
   });
 });
 
@@ -424,7 +478,7 @@ test('save 는 디렉토리가 없으면 생성한 뒤 파일을 쓴다', async 
   });
 });
 
-test('save 는 기존 파일이 손상됐으면 기본값 기반으로 머지해 정상화한다', async () => {
+test('save 는 기존 파일이 손상됐으면 원본을 .bak 으로 남기고 기본값 기반으로 저장한다', async () => {
   await withTmpConfig(async (configPath) => {
     await fs.writeFile(configPath, '{ broken');
 
@@ -433,6 +487,144 @@ test('save 는 기존 파일이 손상됐으면 기본값 기반으로 머지해
     const written = parseConfig(await fs.readFile(configPath, 'utf8'));
     assert.deepEqual(written.options, defaultConfig().options);
     assert.deepEqual(written.selection, { mode: 'plan', model: 'haiku', effort: 'max' });
+    assert.equal(await fs.readFile(`${configPath}.bak`, 'utf8'), '{ broken');
+  });
+});
+
+test('save 는 이미 있는 .bak 을 덮어쓰지 않고 번호를 붙여 남긴다', async () => {
+  await withTmpConfig(async (configPath) => {
+    for (const broken of ['{ 첫 번째', '{ 두 번째', '{ 세 번째']) {
+      await fs.writeFile(configPath, broken);
+      await save({ mode: 'plan', model: 'haiku', effort: 'max' }, { configPath });
+    }
+
+    assert.equal(await fs.readFile(`${configPath}.bak`, 'utf8'), '{ 첫 번째');
+    assert.equal(await fs.readFile(`${configPath}.bak.2`, 'utf8'), '{ 두 번째');
+    assert.equal(await fs.readFile(`${configPath}.bak.3`, 'utf8'), '{ 세 번째');
+  });
+});
+
+test('save 는 options 가 빠진 파일에도 실행에 쓸 options 를 채워 반환한다', async () => {
+  await withTmpConfig(async (configPath) => {
+    await fs.writeFile(configPath, '{}');
+
+    const config = await save({ mode: 'plan', model: 'haiku', effort: 'max' }, { configPath });
+
+    assert.deepEqual(config.options, defaultConfig().options);
+  });
+});
+
+test('save 는 쓰다가 실패하면 기존 파일을 그대로 두고 임시 파일을 남기지 않는다', async () => {
+  await withTmpConfig(async (configPath) => {
+    const original = `${JSON.stringify(defaultConfig(), null, 2)}\n`;
+    await fs.writeFile(configPath, original);
+
+    // 파일 크기 한도를 설정 파일보다 작게 두어 쓰는 도중에 실패하게 한다
+    const script = `
+      import { save } from ${JSON.stringify(new URL('./config.js', import.meta.url).href)};
+      await save({ mode: 'plan' }, { configPath: ${JSON.stringify(configPath)} })
+        .catch((err) => console.log(err.code));
+    `;
+    const stdout = await new Promise((resolve, reject) => {
+      execFile(
+        '/bin/sh',
+        ['-c', 'ulimit -f 1 && exec "$0" --input-type=module -e "$1"', process.execPath, script],
+        (err, out) => (err ? reject(err) : resolve(out)),
+      );
+    });
+
+    assert.equal(stdout.trim(), 'EFBIG');
+    assert.equal(await fs.readFile(configPath, 'utf8'), original);
+    assert.deepEqual(await fs.readdir(path.dirname(configPath)), ['config.json']);
+  });
+});
+
+test('save 는 설정 파일이 symlink 면 링크를 유지하고 가리키는 파일을 바꾼다', async () => {
+  await withTmpConfig(async (configPath) => {
+    const target = path.join(path.dirname(configPath), '내 설정 (dotfiles).json');
+    await fs.writeFile(target, JSON.stringify(defaultConfig()), { mode: 0o600 });
+    await fs.symlink(target, configPath);
+
+    await save({ mode: 'plan' }, { configPath });
+
+    assert.ok((await fs.lstat(configPath)).isSymbolicLink());
+    assert.equal(parseConfig(await fs.readFile(target, 'utf8')).selection.mode, 'plan');
+    assert.equal((await fs.stat(target)).mode & 0o777, 0o600);
+  });
+});
+
+test('save 는 파일 이름이 파일 시스템 한도에 가까워도 저장한다', async () => {
+  await withTmpConfig(async (configPath) => {
+    const target = path.join(path.dirname(configPath), `${'x'.repeat(220)}.json`);
+    await fs.writeFile(target, JSON.stringify(defaultConfig()));
+    await fs.symlink(target, configPath);
+
+    await save({ mode: 'plan' }, { configPath });
+
+    assert.equal(parseConfig(await fs.readFile(target, 'utf8')).selection.mode, 'plan');
+  });
+});
+
+test('save 는 일부 단계만 저장할 때도 구 permission mode 를 옮겨 담는다', async () => {
+  await withTmpConfig(async (configPath) => {
+    await fs.writeFile(configPath, JSON.stringify(legacyModeConfig()));
+
+    const config = await save({ model: 'opus' }, { configPath });
+
+    assert.equal(config.selection.mode, 'manual');
+    assert.equal(parseConfig(await fs.readFile(configPath, 'utf8')).selection.mode, 'manual');
+  });
+});
+
+test('save 는 umask 와 무관하게 기존 파일의 권한을 지킨다', async () => {
+  const umask = process.umask(0o077);
+  try {
+    await withTmpConfig(async (configPath) => {
+      await fs.writeFile(configPath, JSON.stringify(defaultConfig()));
+      await fs.chmod(configPath, 0o664);
+
+      await save({ mode: 'plan' }, { configPath });
+
+      assert.equal((await fs.stat(configPath)).mode & 0o777, 0o664);
+    });
+  } finally {
+    process.umask(umask);
+  }
+});
+
+test('save 는 읽기 전용 파일을 덮어쓰지 않는다', { skip: skipAsRoot }, async () => {
+  await withTmpConfig(async (configPath) => {
+    const original = JSON.stringify(defaultConfig());
+    await fs.writeFile(configPath, original, { mode: 0o444 });
+
+    await assert.rejects(save({ mode: 'plan' }, { configPath }), { code: 'EACCES' });
+
+    assert.equal(await fs.readFile(configPath, 'utf8'), original);
+  });
+});
+
+test('save 는 저장할 수 없는 손상 파일의 백업을 만들지 않는다', { skip: skipAsRoot }, async () => {
+  await withTmpConfig(async (configPath) => {
+    await fs.writeFile(configPath, '{ broken', { mode: 0o444 });
+
+    await assert.rejects(save({ mode: 'plan' }, { configPath }), { code: 'EACCES' });
+
+    assert.deepEqual(await fs.readdir(path.dirname(configPath)), ['config.json']);
+  });
+});
+
+test('save 는 폴더에 새 파일을 만들 수 없으면 기존 파일에 바로 쓴다', { skip: skipAsRoot }, async () => {
+  await withTmpConfig(async (configPath) => {
+    const dir = path.dirname(configPath);
+    await fs.writeFile(configPath, JSON.stringify(defaultConfig()));
+    await fs.chmod(dir, 0o555);
+    try {
+      await save({ mode: 'plan' }, { configPath });
+
+      assert.equal(parseConfig(await fs.readFile(configPath, 'utf8')).selection.mode, 'plan');
+    } finally {
+      await fs.chmod(dir, 0o755);
+    }
   });
 });
 
