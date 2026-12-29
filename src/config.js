@@ -1,6 +1,8 @@
 // tiller 설정 모듈
 // 설정파일 경로 해석, 로드/저장, 기본값 생성, 스키마 검증을 담당한다.
 
+import { randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -50,14 +52,21 @@ export function defaultConfig() {
 }
 
 /**
- * 설정파일의 절대 경로를 해석한다 (XDG Base Directory 기준).
- * `$XDG_CONFIG_HOME` 가 비어있지 않으면 그쪽을, 아니면 `~/.config` 를 base 로 쓴다.
+ * 설정 디렉토리의 base 를 해석한다 (XDG Base Directory 기준).
+ * `$XDG_CONFIG_HOME` 이 절대 경로면 그쪽을, 아니면 `~/.config` 를 쓴다.
+ * 명세가 상대 경로를 무효로 정한다 — 따르면 실행한 폴더마다 설정이 따로 생긴다.
+ */
+function resolveConfigBase(env, homedir) {
+  const xdg = env.XDG_CONFIG_HOME;
+  return xdg && path.isAbsolute(xdg) ? xdg : path.join(homedir, '.config');
+}
+
+/**
+ * 설정파일의 절대 경로를 해석한다.
  * env·homedir 를 주입받아 순수하게 동작한다(테스트 용이).
  */
 export function resolveConfigPath({ env = process.env, homedir = os.homedir() } = {}) {
-  const xdg = env.XDG_CONFIG_HOME;
-  const base = xdg ? xdg : path.join(homedir, '.config');
-  return path.join(base, 'tiller', 'config.json');
+  return path.join(resolveConfigBase(env, homedir), 'tiller', 'config.json');
 }
 
 /**
@@ -65,9 +74,7 @@ export function resolveConfigPath({ env = process.env, homedir = os.homedir() } 
  * tiller 설정이 없을 때 한 번만 읽어 마이그레이션하는 용도다.
  */
 export function resolveLegacyConfigPath({ env = process.env, homedir = os.homedir() } = {}) {
-  const xdg = env.XDG_CONFIG_HOME;
-  const base = xdg ? xdg : path.join(homedir, '.config');
-  return path.join(base, 'clauncher', 'config.json');
+  return path.join(resolveConfigBase(env, homedir), 'clauncher', 'config.json');
 }
 
 // 개명 전 claude 의 permission mode 플래그와 그 자리를 대신하는 현재 플래그.
@@ -125,6 +132,27 @@ export function migrateLegacyPermissionMode(config) {
   return migrated;
 }
 
+// 메뉴에 띄우고 플래그로 조립할 수 있는 항목인지 본다(flag 는 문자열이거나 null).
+function isUsableOption(opt) {
+  return opt?.flag === null || typeof opt?.flag === 'string';
+}
+
+/**
+ * 메뉴를 띄울 수 있도록 options 의 모든 단계를 채운 새 config 를 반환한다.
+ * 손으로 편집하다 빠지거나 비었거나 쓸 수 없는 항목만 남은 단계는 기본 목록을 쓴다.
+ */
+function fillOptions(config) {
+  const options = { ...config.options };
+  const defaults = defaultConfig().options;
+
+  for (const step of SELECTION_STEPS) {
+    const usable = Array.isArray(options[step]) ? options[step].filter(isUsableOption) : [];
+    options[step] = usable.length > 0 ? usable : defaults[step];
+  }
+
+  return { ...config, options };
+}
+
 /**
  * selection 의 각 단계 값이 해당 options 의 flag 중에 존재하는지 검증한다.
  * 무효한 단계(재선택이 필요한 단계)의 배열을 반환한다 — 전부 유효하면 빈 배열.
@@ -145,7 +173,7 @@ export function validateSelection(config) {
 /**
  * JSON 텍스트를 config 객체로 파싱한다.
  * 파싱 실패(손상)나 객체가 아닌 값(숫자·문자열·배열·null)이면 null 을 반환해
- * 호출부(load)가 "손상 → 기본값 재생성" 으로 분기하게 한다.
+ * 호출부(load·save)가 손상된 파일로 분기하게 한다.
  */
 export function parseConfig(text) {
   let parsed;
@@ -180,6 +208,49 @@ function serialize(config) {
 }
 
 /**
+ * config 를 설정파일에 쓴다. 디렉토리가 없으면 생성한다(최초 실행 대비).
+ * 이미 있는 파일은 임시 파일에 다 쓴 뒤 바꿔 넣는다 — 쓰다가 죽어도 원본이 남고,
+ * 동시에 실행한 다른 tiller 가 쓰다 만 파일을 읽지 않는다.
+ * symlink 는 가리키는 파일을 바꾸고, 소유자·권한·읽기 전용 설정은 그대로 지킨다.
+ */
+async function writeConfig(configPath, config) {
+  const text = serialize(config);
+
+  let existing;
+  try {
+    existing = await fs.open(configPath, 'r+'); // 바꿔 넣기는 읽기 전용 파일도 덮으므로 쓰기 권한을 먼저 본다
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+    await fs.mkdir(path.dirname(configPath), { recursive: true });
+    await fs.writeFile(configPath, text);
+    return;
+  }
+  const { mode, uid, gid } = await existing.stat().finally(() => existing.close());
+
+  const target = await fs.realpath(configPath);
+  const temp = `${target}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(temp, text, { mode });
+    await fs.chown(temp, uid, gid); // sudo 로 실행해도 원래 소유자의 파일로 남긴다
+    await fs.chmod(temp, mode); // 만들 때의 mode 에는 umask 가 적용된다
+    await fs.rename(temp, target);
+  } catch (err) {
+    await fs.rm(temp, { force: true });
+    // 폴더에 새 파일을 만들 수 없거나 파일 하나만 마운트된 환경에서는 바꿔 넣을 수 없다
+    if (!['EACCES', 'EPERM', 'EROFS', 'EBUSY'].includes(err.code)) throw err;
+    await fs.writeFile(target, text);
+  }
+}
+
+/**
+ * 옮긴 설정을 파일에 기록한다. 읽기 전용이라 쓰지 못해도 실행은 이어 간다 —
+ * 옮긴 값은 이미 메모리에 있고, 기록되지 않았으면 다음 실행 때 다시 옮긴다.
+ */
+async function writeMigrated(configPath, config) {
+  await writeConfig(configPath, config).catch(() => {});
+}
+
+/**
  * 레거시(clauncher) 설정을 tiller 경로로 복사한다(개명 마이그레이션).
  * 성공하면 마이그레이션된 config 를, 레거시가 없거나 손상됐으면 null 을 반환한다.
  * 레거시 파일은 지우지 않는다 — 구버전 clauncher 를 병행 사용해도 깨지지 않게 한다.
@@ -199,16 +270,22 @@ async function migrateLegacyConfig(configPath, legacyConfigPath) {
 
   // 레거시 설정은 구 permission mode 플래그를 담고 있으므로 옮겨 담아 기록한다.
   const config = migrateLegacyPermissionMode(parsed);
-  await fs.mkdir(path.dirname(configPath), { recursive: true });
-  await fs.writeFile(configPath, serialize(config));
+  await writeMigrated(configPath, config);
   return config;
+}
+
+// 읽어 온 config 를 load 의 반환 형태로 만든다.
+function toLoaded(config) {
+  const filled = fillOptions(config);
+  return { config: filled, invalidSteps: validateSelection(filled) };
 }
 
 /**
  * 설정파일을 읽어 { config, invalidSteps } 를 반환한다.
  * - 파일 없음: 레거시(clauncher) 설정이 있으면 tiller 경로로 마이그레이션해 이어 쓰고,
  *   없으면 최초 실행으로 간주 — 기본 config 와 전체 단계 재선택 신호.
- * - 손상(JSON 파싱 실패): 기본값으로 재생성하고 전체 단계 재선택 신호.
+ * - 손상(JSON 파싱 실패): 기본 config 와 전체 단계 재선택 신호에 더해 corruptedPath 를 채운다.
+ *   편집하다 낸 오타일 수 있으므로 파일은 건드리지 않는다(다시 선택하면 save 가 처리한다).
  * - 정상: 파싱한 config 와 validateSelection 결과(누락=전체, 일부 무효=해당 단계).
  * 어느 경로로 읽었든 구 permission mode 플래그는 migrateLegacyPermissionMode 로 옮겨 담는다.
  * config.options 는 항상 메뉴를 띄울 수 있도록 채워서 반환한다.
@@ -224,9 +301,7 @@ export async function load({
   } catch (err) {
     if (err.code === 'ENOENT') {
       const migrated = await migrateLegacyConfig(configPath, legacyConfigPath);
-      if (migrated) {
-        return { config: migrated, invalidSteps: validateSelection(migrated) };
-      }
+      if (migrated) return toLoaded(migrated);
       return { config: defaultConfig(), invalidSteps: [...SELECTION_STEPS] };
     }
     throw err;
@@ -234,36 +309,57 @@ export async function load({
 
   const parsed = parseConfig(raw);
   if (parsed === null) {
-    const config = defaultConfig();
-    await fs.writeFile(configPath, serialize(config));
-    return { config, invalidSteps: [...SELECTION_STEPS] };
+    return {
+      config: defaultConfig(),
+      invalidSteps: [...SELECTION_STEPS],
+      corruptedPath: configPath,
+    };
   }
 
   // 구 permission mode 플래그가 남아 있으면 옮겨 담고 즉시 기록한다(다음 실행부터는 no-op).
   const config = migrateLegacyPermissionMode(parsed);
   if (config !== parsed) {
-    await fs.writeFile(configPath, serialize(config));
+    await writeMigrated(configPath, config);
   }
 
-  return { config, invalidSteps: validateSelection(config) };
+  return toLoaded(config);
+}
+
+/**
+ * 손상된 설정파일의 내용을 `.bak` 으로 남긴다. 이미 있으면 덮어쓰지 않고 `.bak.2` 부터
+ * 번호를 붙인다 — 먼저 남긴 원본에만 사용자가 편집한 내용이 있을 수 있다.
+ */
+async function backUp(configPath, raw) {
+  // 읽기 전용이면 어차피 저장하지 못한다 — 시도할 때마다 백업만 쌓이지 않게 먼저 확인한다
+  await fs.access(configPath, constants.W_OK);
+
+  for (let n = 1; ; n += 1) {
+    const backupPath = n === 1 ? `${configPath}.bak` : `${configPath}.bak.${n}`;
+    try {
+      await fs.writeFile(backupPath, raw, { flag: 'wx', mode: 0o600 });
+      return;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+    }
+  }
 }
 
 /**
  * selection 만 갱신해 설정파일에 저장한다(사용자가 편집한 options 는 보존).
- * 기존 파일이 없거나 손상됐으면 기본 config 를 base 로 삼아 머지한다.
- * 설정 디렉토리가 없으면 생성한다(최초 실행 대비). 저장한 config 를 반환한다.
+ * 기존 파일이 없으면 기본 config 를 base 로 삼아 머지한다. 손상됐으면 원본을 `.bak` 으로
+ * 남긴 뒤 같은 방법으로 저장한다. 저장한 config 를 options 를 채워 반환한다.
  */
 export async function save(selection, { configPath = resolveConfigPath() } = {}) {
-  let base;
+  let base = null;
   try {
-    base = parseConfig(await fs.readFile(configPath, 'utf8')) ?? defaultConfig();
+    const raw = await fs.readFile(configPath);
+    base = parseConfig(raw.toString('utf8'));
+    if (base === null) await backUp(configPath, raw);
   } catch (err) {
     if (err.code !== 'ENOENT') throw err;
-    base = defaultConfig();
   }
 
-  const config = mergeSelection(base, selection);
-  await fs.mkdir(path.dirname(configPath), { recursive: true });
-  await fs.writeFile(configPath, serialize(config));
-  return config;
+  const config = mergeSelection(base ?? defaultConfig(), selection);
+  await writeConfig(configPath, config);
+  return fillOptions(config);
 }
