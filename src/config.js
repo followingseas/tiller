@@ -228,7 +228,8 @@ async function writeConfig(configPath, config) {
   const { mode, uid, gid } = await existing.stat().finally(() => existing.close());
 
   const target = await fs.realpath(configPath);
-  const temp = `${target}.${randomUUID()}.tmp`;
+  // rename 은 같은 파일 시스템 안에서만 되므로 같은 폴더에 만든다
+  const temp = path.join(path.dirname(target), `.tiller-${randomUUID()}.tmp`);
   try {
     await fs.writeFile(temp, text, { mode });
     await fs.chown(temp, uid, gid); // sudo 로 실행해도 원래 소유자의 파일로 남긴다
@@ -355,6 +356,7 @@ export async function save(selection, { configPath = resolveConfigPath() } = {})
     const raw = await fs.readFile(configPath);
     base = parseConfig(raw.toString('utf8'));
     if (base === null) await backUp(configPath, raw);
+    else base = migrateLegacyPermissionMode(base); // load 가 옮긴 값을 기록하지 못했을 수 있다
   } catch (err) {
     if (err.code !== 'ENOENT') throw err;
   }

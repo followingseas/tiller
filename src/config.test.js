@@ -553,6 +553,29 @@ test('save 는 설정 파일이 symlink 면 링크를 유지하고 가리키는 
   });
 });
 
+test('save 는 파일 이름이 파일 시스템 한도에 가까워도 저장한다', async () => {
+  await withTmpConfig(async (configPath) => {
+    const target = path.join(path.dirname(configPath), `${'x'.repeat(220)}.json`);
+    await fs.writeFile(target, JSON.stringify(defaultConfig()));
+    await fs.symlink(target, configPath);
+
+    await save({ mode: 'plan' }, { configPath });
+
+    assert.equal(parseConfig(await fs.readFile(target, 'utf8')).selection.mode, 'plan');
+  });
+});
+
+test('save 는 일부 단계만 저장할 때도 구 permission mode 를 옮겨 담는다', async () => {
+  await withTmpConfig(async (configPath) => {
+    await fs.writeFile(configPath, JSON.stringify(legacyModeConfig()));
+
+    const config = await save({ model: 'opus' }, { configPath });
+
+    assert.equal(config.selection.mode, 'manual');
+    assert.equal(parseConfig(await fs.readFile(configPath, 'utf8')).selection.mode, 'manual');
+  });
+});
+
 test('save 는 umask 와 무관하게 기존 파일의 권한을 지킨다', async () => {
   const umask = process.umask(0o077);
   try {
